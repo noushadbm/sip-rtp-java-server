@@ -1,0 +1,24 @@
+# Maven and Java build output
+/target/
+*.class
+
+# Local playback files
+/media/*
+
+# IDE settings and output
+.idea/
+*.iml
+/out/
+.vscode/
+.classpath
+.project
+.settings/
+
+# Logs and JVM diagnostics
+*.log
+hs_err_pid*
+*.hprof
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
