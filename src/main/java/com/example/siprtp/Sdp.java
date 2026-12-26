@@ -3,7 +3,7 @@ package com.example.siprtp;
 import java.util.*;
 import java.util.function.IntSupplier;
 
-import com.example.siprtp.MediaStreamer.Track;
+import com.example.siprtp.media.MediaEngine.Track;
 
 /** Minimal SDP offer parser and answer builder. */
 final class Sdp {

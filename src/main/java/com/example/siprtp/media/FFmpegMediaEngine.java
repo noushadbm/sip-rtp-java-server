@@ -1,4 +1,4 @@
-package com.example.siprtp;
+package com.example.siprtp.media;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -10,13 +10,15 @@ import org.apache.log4j.Level;
 import org.apache.log4j.Logger;
 
 /** Thin wrapper around ffprobe/ffmpeg. */
-final class MediaStreamer {
-    private static final Logger LOG = Logger.getLogger(MediaStreamer.class);
+public record FFmpegMediaEngine(String ffmpeg, String ffprobe) implements MediaEngine {
+    private static final Logger LOG = Logger.getLogger(FFmpegMediaEngine.class);
 
-    record Track(String type, String remoteIp, int remotePort, int localPort, int payloadType, String codec) {}
+    @Override public Streams inspect(Path file) {
+        return new Streams(hasStream(ffprobe, file, "a"), hasStream(ffprobe, file, "v"));
+    }
 
     /** selector: "a" for audio, "v" for video. */
-    static boolean hasStream(String ffprobe, Path file, String selector) {
+    private static boolean hasStream(String ffprobe, Path file, String selector) {
         try {
             Process p = new ProcessBuilder(ffprobe, "-v", "error", "-select_streams", selector,
                     "-show_entries", "stream=index", "-of", "csv=p=0", file.toString())
@@ -36,7 +38,7 @@ final class MediaStreamer {
         }
     }
 
-    static Process start(String ffmpeg, Path file, List<Track> tracks) throws IOException {
+    @Override public MediaSession start(Path file, List<Track> tracks, Runnable onFinished) throws IOException {
         List<String> cmd = new ArrayList<>(List.of(
                 ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin",
                 "-re", "-i", file.toString()));
@@ -62,7 +64,10 @@ final class MediaStreamer {
         // Drain both pipes even when DEBUG is disabled so FFmpeg cannot block on output.
         logOutput(process.inputReader(StandardCharsets.UTF_8), process.pid(), Level.DEBUG);
         logOutput(process.errorReader(StandardCharsets.UTF_8), process.pid(), Level.WARN);
-        return process;
+        process.onExit().thenRunAsync(onFinished);
+        return () -> {
+            if (process.isAlive()) process.destroy();
+        };
     }
 
     private static void logOutput(BufferedReader reader, long pid, Level level) {
@@ -83,6 +88,4 @@ final class MediaStreamer {
         return "rtp://%s:%d?localrtpport=%d&pkt_size=%d"
                 .formatted(t.remoteIp(), t.remotePort(), t.localPort(), pktSize);
     }
-
-    private MediaStreamer() {}
 }

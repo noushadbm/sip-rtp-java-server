@@ -23,7 +23,10 @@ import javax.sip.message.Message;
 import javax.sip.message.Request;
 import javax.sip.message.Response;
 
-import com.example.siprtp.MediaStreamer.Track;
+import com.example.siprtp.media.FFmpegMediaEngine;
+import com.example.siprtp.media.GStreamerMediaEngine;
+import com.example.siprtp.media.MediaEngine;
+import com.example.siprtp.media.MediaEngine.Track;
 import gov.nist.javax.sip.TransactionExt;
 import org.apache.log4j.Logger;
 
@@ -31,7 +34,7 @@ public class SipRtpServer implements SipListener {
     private static final Logger LOG = Logger.getLogger(SipRtpServer.class);
 
     record Config(String ip, int sipPort, Path mediaDir, int rtpMin, int rtpMax,
-                  String ffmpeg, String ffprobe) {}
+                  MediaEngine engine) {}
 
     private final Config cfg;
     private MessageFactory msgFactory;
@@ -109,12 +112,11 @@ public class SipRtpServer implements SipListener {
         }
         List<Sdp.Media> offer = Sdp.parse(new String(body, StandardCharsets.UTF_8));
 
-        boolean hasAudio = MediaStreamer.hasStream(cfg.ffprobe(), file, "a");
-        boolean hasVideo = MediaStreamer.hasStream(cfg.ffprobe(), file, "v");
+        MediaEngine.Streams streams = cfg.engine().inspect(file);
 
         Sdp.Answer answer;
         try {
-            answer = Sdp.negotiate(offer, hasAudio, hasVideo, this::allocPort, cfg.ip());
+            answer = Sdp.negotiate(offer, streams.audio(), streams.video(), this::allocPort, cfg.ip());
         } catch (IllegalStateException ex) {
             finalReply(st, req, Response.SERVICE_UNAVAILABLE);
             return;
@@ -161,9 +163,8 @@ public class SipRtpServer implements SipListener {
         final Dialog dialog;
         final Path file;
         final List<Track> tracks;
-        final AtomicBoolean started = new AtomicBoolean();
         final AtomicBoolean ended = new AtomicBoolean();
-        volatile Process process;
+        MediaEngine.MediaSession session;
 
         Call(String callId, SipProvider provider, Dialog dialog, Path file, List<Track> tracks) {
             this.callId = callId;
@@ -173,18 +174,17 @@ public class SipRtpServer implements SipListener {
             this.tracks = tracks;
         }
 
-        void start() {
-            if (!started.compareAndSet(false, true)) return; // ignore duplicate ACKs
+        synchronized void start() {
+            if (ended.get() || session != null) return;
             try {
-                process = MediaStreamer.start(cfg.ffmpeg(), file, tracks);
-                process.onExit().thenRun(this::hangUpFromServer);
-            } catch (IOException ex) {
-                LOG.error("Cannot start FFmpeg for call " + callId, ex);
+                session = cfg.engine().start(file, tracks, this::hangUpFromServer);
+            } catch (IOException | RuntimeException ex) {
+                LOG.error("Cannot start playback for call " + callId, ex);
                 hangUpFromServer();
             }
         }
 
-        /** File finished (or ffmpeg died): send BYE to the caller. */
+        /** Playback finished or failed: send BYE to the caller. */
         void hangUpFromServer() {
             if (!ended.compareAndSet(false, true)) return;
             cleanup();
@@ -207,11 +207,15 @@ public class SipRtpServer implements SipListener {
             }
         }
 
-        void cleanup() {
-            calls.remove(callId);
-            Process p = process;
-            if (p != null && p.isAlive()) p.destroy();
-            tracks.forEach(t -> releasePort(t.localPort()));
+        synchronized void cleanup() {
+            if (!calls.remove(callId, this)) return;
+            try {
+                if (session != null) session.close();
+            } catch (RuntimeException ex) {
+                LOG.error("Cannot close media session for " + callId, ex);
+            } finally {
+                tracks.forEach(t -> releasePort(t.localPort()));
+            }
         }
     }
 
@@ -312,16 +316,24 @@ public class SipRtpServer implements SipListener {
 
     public static void main(String[] args) throws Exception {
         Map<String, String> a = new HashMap<>();
+        if (args.length % 2 != 0) throw new IllegalArgumentException("Expected --option value pairs");
         for (int i = 0; i + 1 < args.length; i += 2) a.put(args[i], args[i + 1]);
 
+        String engine = a.getOrDefault("--engine", "gstreamer").toLowerCase(Locale.ROOT);
+        MediaEngine media = switch (engine) {
+            case "gstreamer" -> new GStreamerMediaEngine();
+            case "ffmpeg" -> new FFmpegMediaEngine(a.getOrDefault("--ffmpeg", "ffmpeg"),
+                    a.getOrDefault("--ffprobe", "ffprobe"));
+            default -> throw new IllegalArgumentException("Unknown --engine " + engine + "; use gstreamer or ffmpeg");
+        };
+        LOG.info("Media engine: " + engine);
         Config cfg = new Config(
                 a.getOrDefault("--ip", detectIp()),
                 Integer.parseInt(a.getOrDefault("--port", "5060")),
                 Path.of(a.getOrDefault("--media", "media")),
                 Integer.parseInt(a.getOrDefault("--rtp-min", "10000")),
                 Integer.parseInt(a.getOrDefault("--rtp-max", "10999")),
-                a.getOrDefault("--ffmpeg", "ffmpeg"),
-                a.getOrDefault("--ffprobe", "ffprobe"));
+                media);
 
         if (!Files.isDirectory(cfg.mediaDir())) {
             throw new IllegalArgumentException("Media directory not found: " + cfg.mediaDir().toAbsolutePath());
@@ -330,7 +342,7 @@ public class SipRtpServer implements SipListener {
         server.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() ->
-                new ArrayList<>(server.calls.values()).forEach(Call::cleanup)));
+                new ArrayList<>(server.calls.values()).forEach(Call::endFromRemote)));
         Thread.currentThread().join();
     }
 
