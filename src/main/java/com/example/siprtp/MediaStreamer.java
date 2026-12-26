@@ -1,13 +1,17 @@
 package com.example.siprtp;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.log4j.Level;
+import org.apache.log4j.Logger;
 
 /** Thin wrapper around ffprobe/ffmpeg. */
 final class MediaStreamer {
+    private static final Logger LOG = Logger.getLogger(MediaStreamer.class);
 
     record Track(String type, String remoteIp, int remotePort, int localPort, int payloadType, String codec) {}
 
@@ -18,13 +22,16 @@ final class MediaStreamer {
                     "-show_entries", "stream=index", "-of", "csv=p=0", file.toString())
                     .redirectErrorStream(true).start();
             String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            p.waitFor();
+            if (p.waitFor() != 0) {
+                LOG.warn("FFprobe failed for " + file + ": " + out);
+                return false;
+            }
             return !out.isEmpty();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
         } catch (IOException e) {
-            System.err.println("ffprobe failed: " + e.getMessage());
+            LOG.error("Cannot run FFprobe for " + file, e);
             return false;
         }
     }
@@ -50,11 +57,25 @@ final class MediaStreamer {
                         "-f", "rtp", url(t, 1200)));
             }
         }
-        System.out.println("Starting: " + String.join(" ", cmd));
-        return new ProcessBuilder(cmd)
-                .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.INHERIT)
-                .start();
+        LOG.info("Starting: " + String.join(" ", cmd));
+        Process process = new ProcessBuilder(cmd).start();
+        // Drain both pipes even when DEBUG is disabled so FFmpeg cannot block on output.
+        logOutput(process.inputReader(StandardCharsets.UTF_8), process.pid(), Level.DEBUG);
+        logOutput(process.errorReader(StandardCharsets.UTF_8), process.pid(), Level.WARN);
+        return process;
+    }
+
+    private static void logOutput(BufferedReader reader, long pid, Level level) {
+        Thread.ofVirtual().name("ffmpeg-" + pid).start(() -> {
+            try (reader) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    LOG.log(level, line);
+                }
+            } catch (IOException e) {
+                LOG.debug("FFmpeg[" + pid + "] output closed", e);
+            }
+        });
     }
 
     /** localrtpport makes the RTP source port match the port we advertised in SDP. */

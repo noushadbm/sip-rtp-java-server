@@ -10,6 +10,7 @@ import java.text.ParseException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
@@ -18,12 +19,16 @@ import javax.sip.address.SipURI;
 import javax.sip.address.AddressFactory;
 import javax.sip.header.*;
 import javax.sip.message.MessageFactory;
+import javax.sip.message.Message;
 import javax.sip.message.Request;
 import javax.sip.message.Response;
 
 import com.example.siprtp.MediaStreamer.Track;
+import gov.nist.javax.sip.TransactionExt;
+import org.apache.log4j.Logger;
 
 public class SipRtpServer implements SipListener {
+    private static final Logger LOG = Logger.getLogger(SipRtpServer.class);
 
     record Config(String ip, int sipPort, Path mediaDir, int rtpMin, int rtpMax,
                   String ffmpeg, String ffprobe) {}
@@ -56,8 +61,8 @@ public class SipRtpServer implements SipListener {
             SipProvider provider = stack.createSipProvider(lp);
             provider.addSipListener(this);
         }
-        System.out.printf("SIP server listening on %s:%d (udp/tcp), media dir: %s%n",
-                cfg.ip(), cfg.sipPort(), cfg.mediaDir().toAbsolutePath());
+        LOG.info("SIP server listening on %s:%d (udp/tcp), media dir: %s"
+                .formatted(cfg.ip(), cfg.sipPort(), cfg.mediaDir().toAbsolutePath()));
     }
 
     // ------------------------------------------------------------------ SIP requests
@@ -76,7 +81,7 @@ public class SipRtpServer implements SipListener {
                 default              -> reply(e, prov, Response.METHOD_NOT_ALLOWED);
             }
         } catch (Exception ex) {
-            ex.printStackTrace();
+            LOG.error("Failed to process " + req.getMethod() + " Call-ID=" + callId(req), ex);
         }
     }
 
@@ -85,13 +90,13 @@ public class SipRtpServer implements SipListener {
         ServerTransaction st = e.getServerTransaction();
         if (st == null) st = prov.getNewServerTransaction(req);
 
-        st.sendResponse(msgFactory.createResponse(Response.TRYING, req));
+        sendResponse(st, msgFactory.createResponse(Response.TRYING, req));
 
         // 1. Which file?
         String name = (req.getRequestURI() instanceof SipURI uri) ? uri.getUser() : null;
         Path file = name == null ? null : resolveMedia(name);
         if (file == null) {
-            System.out.println("INVITE for '" + name + "': not found -> 404");
+            LOG.warn("INVITE for '" + name + "': not found -> 404");
             finalReply(st, req, Response.NOT_FOUND);
             return;
         }
@@ -132,11 +137,12 @@ public class SipRtpServer implements SipListener {
         Dialog dialog = st.getDialog();
         Call call = new Call(callId(req), prov, dialog, file, answer.tracks());
         calls.put(call.callId, call);          // register before sending, so the ACK always finds it
-        st.sendResponse(ok);
-        System.out.println("Accepted call " + call.callId + " -> " + file.getFileName());
+        sendResponse(st, ok);
+        LOG.info("Accepted call " + call.callId + " -> " + file.getFileName());
     }
 
     private void onAck(Request req) {
+        LOG.info("SIP received " + describe(req));
         Call call = calls.get(callId(req));
         if (call != null) call.start();
     }
@@ -173,7 +179,7 @@ public class SipRtpServer implements SipListener {
                 process = MediaStreamer.start(cfg.ffmpeg(), file, tracks);
                 process.onExit().thenRun(this::hangUpFromServer);
             } catch (IOException ex) {
-                System.err.println("Cannot start ffmpeg: " + ex.getMessage());
+                LOG.error("Cannot start FFmpeg for call " + callId, ex);
                 hangUpFromServer();
             }
         }
@@ -184,17 +190,20 @@ public class SipRtpServer implements SipListener {
             cleanup();
             try {
                 Request bye = dialog.createRequest(Request.BYE);
-                dialog.sendRequest(provider.getNewClientTransaction(bye));
-                System.out.println("Playback finished, sent BYE for " + callId);
+                ClientTransaction tx = provider.getNewClientTransaction(bye);
+                // The call is already cleaned up; retain timing on the transaction itself.
+                tx.setApplicationData(System.nanoTime());
+                LOG.info("SIP sending " + describe(bye) + " to " + peer(tx));
+                dialog.sendRequest(tx);
             } catch (Exception ex) {
-                ex.printStackTrace();
+                LOG.error("Failed to send BYE for call " + callId, ex);
             }
         }
 
         void endFromRemote() {
             if (ended.compareAndSet(false, true)) {
                 cleanup();
-                System.out.println("Caller hung up: " + callId);
+                LOG.info("Caller hung up: " + callId);
             }
         }
 
@@ -236,7 +245,7 @@ public class SipRtpServer implements SipListener {
 
     private synchronized void releasePort(int p) { usedPorts.remove(p); }
 
-    private static String callId(Request r) {
+    private static String callId(Message r) {
         return ((CallIdHeader) r.getHeader(CallIdHeader.NAME)).getCallId();
     }
 
@@ -248,20 +257,54 @@ public class SipRtpServer implements SipListener {
     private void finalReply(ServerTransaction st, Request req, int code) throws Exception {
         Response r = msgFactory.createResponse(code, req);
         tag(r);
-        st.sendResponse(r);
+        sendResponse(st, r);
     }
 
     private void reply(RequestEvent e, SipProvider prov, int code) throws Exception {
         ServerTransaction st = e.getServerTransaction();
         if (st == null) st = prov.getNewServerTransaction(e.getRequest());
-        st.sendResponse(msgFactory.createResponse(code, e.getRequest()));
+        sendResponse(st, msgFactory.createResponse(code, e.getRequest()));
     }
 
-    // ------------------------------------------------------------------ unused callbacks
+    // ------------------------------------------------------------------ SIP diagnostics
 
-    @Override public void processResponse(ResponseEvent e) { }
-    @Override public void processTimeout(TimeoutEvent e) { }
-    @Override public void processIOException(IOExceptionEvent e) { }
+    private static String describe(Message message) {
+        CSeqHeader seq = (CSeqHeader) message.getHeader(CSeqHeader.NAME);
+        String status = message instanceof Response r ? r.getStatusCode() + " " + r.getReasonPhrase() + " " : "";
+        return status + seq.getMethod() + " CSeq=" + seq.getSeqNumber() + " Call-ID=" + callId(message);
+    }
+
+    private static String peer(Transaction tx) {
+        if (!(tx instanceof TransactionExt t)) return "unknown";
+        return t.getTransport() + " " + t.getPeerAddress() + ":" + t.getPeerPort();
+    }
+
+    private static String elapsed(Transaction tx) {
+        if (tx == null || !(tx.getApplicationData() instanceof Long start)) return "";
+        return " after " + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms";
+    }
+
+    private static void sendResponse(ServerTransaction tx, Response response) throws SipException, InvalidArgumentException {
+        LOG.info("SIP sending " + describe(response) + " to " + peer(tx));
+        tx.sendResponse(response);
+    }
+
+    @Override public void processResponse(ResponseEvent e) {
+        ClientTransaction tx = e.getClientTransaction();
+        LOG.info("SIP received " + describe(e.getResponse()) + " from " + peer(tx) + elapsed(tx));
+    }
+
+    @Override public void processTimeout(TimeoutEvent e) {
+        Transaction tx = e.isServerTransaction() ? e.getServerTransaction() : e.getClientTransaction();
+        String event = e.getTimeout() == Timeout.RETRANSMIT ? "retransmission" : "timeout";
+        String action = e.isServerTransaction() ? "handling" : "waiting for response to";
+        LOG.warn("SIP %s %s %s peer=%s%s".formatted(event, action, describe(tx.getRequest()), peer(tx), elapsed(tx)));
+    }
+
+    @Override public void processIOException(IOExceptionEvent e) {
+        LOG.error("SIP I/O error: %s %s:%d".formatted(e.getTransport(), e.getHost(), e.getPort()));
+    }
+
     @Override public void processTransactionTerminated(TransactionTerminatedEvent e) { }
     @Override public void processDialogTerminated(DialogTerminatedEvent e) { }
 
